@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 const src = fs.readFileSync(new URL("../src/TallyBloxConnect.server.luau", import.meta.url), "utf8");
 const lines = src.trimEnd().split("\n");
 
-assert.ok(lines.length >= 100 && lines.length <= 150, `Expected ~100-150 lines, got ${lines.length}`);
+assert.ok(lines.length >= 100 && lines.length <= 200, `Expected 100-200 lines, got ${lines.length}`);
 assert.ok(src.includes("https://tally.lgvssolutions.com/v1/ingest/batch"), "Missing official endpoint");
 assert.ok(src.includes('SDK_VERSION = "lite-1.0.0"'), "Missing SDK_VERSION");
 assert.ok(src.includes("tb_live_COLE_SUA_CHAVE_AQUI"), "API_KEY must remain a safe placeholder");

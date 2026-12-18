@@ -13,12 +13,28 @@ local INGEST_URL = "https://tally.lgvssolutions.com/v1/ingest/batch"
 local SDK_VERSION = "lite-1.0.0"
 local BATCH_INTERVAL, MAX_BATCH, MAX_QUEUE, CANCEL_DEDUP_SEC = 45, 100, 300, 8
 
-local queue, sessions, passCache, recentCancels = {}, {}, {}, {}
-local consecutiveFails, pausedUntil, isSending, isClosing = 0, 0, false, false
+local queue, sessions, passCache = {}, {}, {}
+local consecutiveFails, pausedUntil, inFlight, isClosing = 0, 0, 0, false
+
+-- Fila cheia: descarta primeiro interacoes (prompts), depois o evento mais antigo.
+local function makeRoom(incoming)
+	for i, e in ipairs(queue) do
+		if e.event_name == "prompt_triggered" then table.remove(queue, i) return true end
+	end
+	if incoming == "prompt_triggered" then return false end
+	table.remove(queue, 1)
+	return true
+end
+
+local function cut(s)
+	s = (s or ""):sub(1, 80)
+	while not utf8.len(s) do s = s:sub(1, -2) end
+	return s
+end
 
 local function enqueue(name, userId, sessionId, attrs)
 	if API_KEY == "" or API_KEY:find("COLE_SUA_CHAVE") then return end
-	if #queue >= MAX_QUEUE then table.remove(queue, 1) end
+	if #queue >= MAX_QUEUE and not makeRoom(name) then return end
 	table.insert(queue, {
 		event_id = HttpService:GenerateGUID(false), event_name = name, occurred_at = os.time(),
 		universe_id = game.GameId, place_id = game.PlaceId, job_id = game.JobId,
@@ -27,11 +43,10 @@ local function enqueue(name, userId, sessionId, attrs)
 end
 
 local function flush(closing)
-	if isSending or #queue == 0 or (not closing and os.clock() < pausedUntil) then return end
-	isSending = true
-	local n = math.min(#queue, MAX_BATCH)
+	if #queue == 0 or (not closing and (inFlight > 0 or os.clock() < pausedUntil)) then return end
+	inFlight += 1
 	local batch = {}
-	for i = 1, n do batch[i] = queue[i] end
+	for i = 1, math.min(#queue, MAX_BATCH) do batch[i] = table.remove(queue, 1) end
 	local ok, res = pcall(function()
 		return HttpService:RequestAsync({
 			Url = INGEST_URL, Method = "POST",
@@ -39,21 +54,50 @@ local function flush(closing)
 			Body = HttpService:JSONEncode({ batch_id = HttpService:GenerateGUID(false), sent_at = os.time(), events = batch }),
 		})
 	end)
-	if ok and res and res.Success then
-		for _ = 1, n do table.remove(queue, 1) end
+	inFlight -= 1
+	local code = ok and res.StatusCode or 0
+	if ok and res.Success then
 		consecutiveFails, pausedUntil = 0, 0
-	else
-		consecutiveFails += 1
-		if consecutiveFails >= 3 then pausedUntil, consecutiveFails = os.clock() + 300, 0 end
+		return true
 	end
-	isSending = false
+	if code == 400 or code == 413 then warn("[TallyBlox] lote descartado, HTTP " .. code) return end
+	for i = #batch, 1, -1 do table.insert(queue, 1, batch[i]) end
+	while #queue > MAX_QUEUE do makeRoom() end
+	consecutiveFails += 1
+	if code == 401 or code == 403 then
+		pausedUntil = os.clock() + 1800
+		warn("[TallyBlox] chave recusada, HTTP " .. code)
+	elseif code == 429 then
+		local headers = res.Headers or {}
+		local wait = tonumber(headers["retry-after"] or headers["Retry-After"]) or 60 * 2 ^ (consecutiveFails - 1)
+		pausedUntil = os.clock() + math.clamp(wait, 1, 900) + math.random(0, 15)
+	elseif consecutiveFails >= 3 then
+		pausedUntil = os.clock() + math.min(120 * 2 ^ (consecutiveFails - 3), 900) + math.random(0, 30)
+	end
 end
 
 local function onPlayerAdded(player)
 	if sessions[player.UserId] then return end
 	local now = os.time()
 	local sid = string.format("s-%d-%d-%s", player.UserId, now, HttpService:GenerateGUID(false):sub(1, 8))
-	sessions[player.UserId] = { id = sid, joinedAt = now, deaths = 0 }
+	sessions[player.UserId] = { id = sid, joinedAt = now, deaths = 0, cancels = {}, prompts = 0, window = 0 }
+	local function onCharacter(char)
+		local cur = sessions[player.UserId]
+		if not cur or cur.char == char then return end
+		cur.char = char
+		local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 10)
+		if not hum then return end
+		hum.Died:Connect(function()
+			local st = sessions[player.UserId]
+			if not st then return end
+			st.deaths += 1
+			enqueue("player_died", player.UserId, st.id, {
+				seconds_since_join = math.max(0, os.time() - st.joinedAt), death_index_in_session = st.deaths,
+			})
+		end)
+	end
+	player.CharacterAdded:Connect(onCharacter)
+	if player.Character then task.spawn(onCharacter, player.Character) end
 	local okCountry, country = pcall(LocalizationService.GetCountryRegionForPlayerAsync, LocalizationService, player)
 	local okJoin, join = pcall(player.GetJoinData, player)
 	join = (okJoin and type(join) == "table") and join or {}
@@ -66,18 +110,6 @@ local function onPlayerAdded(player)
 		referred_by_player_id = join.ReferredByPlayerId,
 		join_source = joinSource ~= nil and tostring(joinSource) or nil,
 	})
-	player.CharacterAdded:Connect(function(char)
-		local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 10)
-		if not hum then return end
-		hum.Died:Connect(function()
-			local st = sessions[player.UserId]
-			if not st then return end
-			st.deaths += 1
-			enqueue("player_died", player.UserId, st.id, {
-				seconds_since_join = math.max(0, os.time() - st.joinedAt), death_index_in_session = st.deaths,
-			})
-		end)
-	end)
 end
 
 local function endSession(player, reason)
@@ -96,8 +128,11 @@ Players.PlayerRemoving:Connect(function(player) endSession(player, "player_remov
 ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
 	local s = player and sessions[player.UserId]
 	if not s then return end
-	local act, obj, pname = (prompt.ActionText or ""):sub(1, 80), (prompt.ObjectText or ""):sub(1, 80), (prompt.Name or ""):sub(1, 80)
+	local act, obj, pname = cut(prompt.ActionText), cut(prompt.ObjectText), cut(prompt.Name)
 	if act == "" and obj == "" and pname == "" then return end
+	if os.clock() - s.window >= BATCH_INTERVAL then s.window, s.prompts = os.clock(), 0 end
+	s.prompts += 1
+	if s.prompts > 20 then return end
 	enqueue("prompt_triggered", player.UserId, s.id, {
 		action_text = act, object_text = obj, prompt_name = pname,
 		seconds_since_join = math.max(0, os.time() - s.joinedAt),
@@ -108,27 +143,32 @@ MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(player, passI
 	local s = player and sessions[player.UserId]
 	if not s then return end
 	if not wasPurchased then
-		local k = player.UserId .. ":" .. tostring(passId)
+		local k, recentCancels = passId, s.cancels
 		if recentCancels[k] and os.clock() - recentCancels[k] < CANCEL_DEDUP_SEC then return end
 		recentCancels[k] = os.clock()
 	end
 	local info = passCache[passId]
-	if info == nil then
-		local ok, res = pcall(MarketplaceService.GetProductInfo, MarketplaceService, passId, Enum.InfoType.GamePass)
-		info = (ok and type(res) == "table") and { name = res.Name, price = res.PriceInRobux } or false
-		passCache[passId] = info
-	end
-	enqueue("gamepass_prompt_finished", player.UserId, s.id, {
+	local attrs = {
 		game_pass_id = passId, was_purchased = wasPurchased,
-		pass_name = info and info.name or nil, price_robux = info and info.price or nil,
+		pass_name = info and info.name, price_robux = info and info.price,
 		seconds_since_join = math.max(0, os.time() - s.joinedAt),
-	})
+	}
+	enqueue("gamepass_prompt_finished", player.UserId, s.id, attrs)
+	if info then return end
+	local ok, res = pcall(MarketplaceService.GetProductInfoAsync, MarketplaceService, passId, Enum.InfoType.GamePass)
+	if not ok or type(res) ~= "table" then return end
+	passCache[passId] = { name = res.Name, price = res.PriceInRobux }
+	attrs.pass_name, attrs.price_robux = res.Name, res.PriceInRobux
 end)
 
 task.spawn(function()
 	while not isClosing do
 		enqueue("server_heartbeat", nil, nil, { player_count = #Players:GetPlayers(), is_closing = false })
-		task.spawn(flush, false)
+		task.spawn(function()
+			for _ = 1, 3 do
+				if not flush(false) or #queue < MAX_BATCH then break end
+			end
+		end)
 		task.wait(BATCH_INTERVAL)
 	end
 end)
@@ -137,9 +177,10 @@ game:BindToClose(function()
 	isClosing = true
 	for _, p in ipairs(Players:GetPlayers()) do endSession(p, "server_closing") end
 	enqueue("server_heartbeat", nil, nil, { player_count = #Players:GetPlayers(), is_closing = true })
-	local deadline = os.clock() + 2
-	while #queue > 0 and os.clock() < deadline do
-		flush(true)
-		if #queue > 0 then task.wait(0.1) end
+	local deadline, pause = os.clock() + 5, 0.25
+	while (#queue > 0 or inFlight > 0) and os.clock() < deadline do
+		if #queue > 0 then task.spawn(flush, true) end
+		task.wait(pause)
+		pause = math.min(pause * 2, 2)
 	end
 end)
