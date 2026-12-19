@@ -1,5 +1,5 @@
 -- TallyBlox Connect (Lite v1.0.0) | https://github.com/tallyblox/connect
--- Somente leitura. Zero LocalScript, RemoteEvent, ProcessReceipt ou ofuscacao.
+-- Somente leitura (exceto com CONFIG_AO_VIVO). Zero LocalScript, RemoteEvent, ProcessReceipt ou ofuscacao.
 -- Cole este Script em ServerScriptService e substitua API_KEY pela chave do portal.
 
 local HttpService = game:GetService("HttpService")
@@ -7,6 +7,7 @@ local Players = game:GetService("Players")
 local MarketplaceService = game:GetService("MarketplaceService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local LocalizationService = game:GetService("LocalizationService")
+local ServerStorage = game:GetService("ServerStorage")
 
 local API_KEY = "tb_live_COLE_SUA_CHAVE_AQUI"
 local INGEST_URL = "https://tally.lgvssolutions.com/v1/ingest/batch"
@@ -42,6 +43,32 @@ local function enqueue(name, userId, sessionId, attrs)
 	})
 end
 
+-- Variaveis ao vivo, DESLIGADO por padrao. Ligado, grava os valores do painel como atributos
+-- de ServerStorage.TallyBloxConfig. So dados (numero, booleano, texto): nada e executado.
+local CONFIG_AO_VIVO = false
+local configVersion, configFolder = 0, nil
+
+local function applyConfig(body) -- chamar com pcall: resposta malformada gera erro antes de gravar
+	local config = HttpService:JSONDecode(body).config
+	if not config or config.version <= configVersion then return end
+	local values, count = {}, 0
+	for name, value in pairs(config.values) do
+		local kind = type(value)
+		if count < 100 and #name <= 50 and name:match("^%a[%w_]*$") and not name:match("^RBX")
+			and (kind == "number" or kind == "boolean" or (kind == "string" and #value <= 1000)) then
+			values[name], count = value, count + 1
+		end
+	end
+	local folder = configFolder or Instance.new("Configuration")
+	for name in pairs(folder:GetAttributes()) do
+		if name ~= "_version" and values[name] == nil then folder:SetAttribute(name, nil) end
+	end
+	for name, value in pairs(values) do folder:SetAttribute(name, value) end
+	folder:SetAttribute("_version", config.version) -- por ultimo: avisa que tudo ja foi aplicado
+	if not configFolder then folder.Name, folder.Parent = "TallyBloxConfig", ServerStorage end
+	configFolder, configVersion = folder, config.version
+end
+
 local function flush(closing)
 	if #queue == 0 or (not closing and (inFlight > 0 or os.clock() < pausedUntil)) then return end
 	inFlight += 1
@@ -51,13 +78,15 @@ local function flush(closing)
 		return HttpService:RequestAsync({
 			Url = INGEST_URL, Method = "POST",
 			Headers = { ["Content-Type"] = "application/json", ["x-api-key"] = API_KEY },
-			Body = HttpService:JSONEncode({ batch_id = HttpService:GenerateGUID(false), sent_at = os.time(), events = batch }),
+			Body = HttpService:JSONEncode({ batch_id = HttpService:GenerateGUID(false), sent_at = os.time(), events = batch,
+				config_version = CONFIG_AO_VIVO and configVersion or nil }),
 		})
 	end)
 	inFlight -= 1
 	local code = ok and res.StatusCode or 0
 	if ok and res.Success then
 		consecutiveFails, pausedUntil = 0, 0
+		if CONFIG_AO_VIVO and not closing and not pcall(applyConfig, res.Body) then warn("[TallyBlox] configuracao ignorada") end
 		return true
 	end
 	if code == 400 or code == 413 then warn("[TallyBlox] lote descartado, HTTP " .. code) return end

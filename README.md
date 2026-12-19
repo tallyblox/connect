@@ -1,12 +1,12 @@
 # TallyBlox Connect (`lite-1.0.0`)
 
-Conector **100% aberto, auditável e somente leitura** para o piloto **TallyBlox Lite** no Roblox.
+Conector **100% aberto, auditável e somente leitura por padrão** para o piloto **TallyBlox Lite** no Roblox.
 
 ## Garantias Técnicas e de Segurança
 
-- **1 único `Script` em `ServerScriptService`** (`src/TallyBloxConnect.server.luau`): sem `LocalScript`, sem `RemoteEvent`, sem pastas extras.
+- **1 único `Script` em `ServerScriptService`** (`src/TallyBloxConnect.server.luau`): sem `LocalScript`, sem `RemoteEvent`, sem pastas extras (só com as variáveis ao vivo ligadas existe uma `Configuration` em `ServerStorage`).
 - **Zero caixa-preta:** sem ofuscação, sem `require(assetId)` externo, sem `loadstring`, sem `getfenv`/`setfenv`, sem `InsertService`.
-- **Somente leitura:** nunca cria, altera ou destrói instâncias do jogo (`workspace`, `ReplicatedStorage`, `StarterGui`, `DataStoreService`) e **nunca toca em `MarketplaceService.ProcessReceipt`**.
+- **Somente leitura por padrão:** nunca cria, altera ou destrói instâncias do jogo (`workspace`, `ReplicatedStorage`, `StarterGui`, `DataStoreService`) e **nunca toca em `MarketplaceService.ProcessReceipt`**. A única exceção é `ServerStorage.TallyBloxConfig`, criada e atualizada apenas com `CONFIG_AO_VIVO = true`.
 - **Zero dados pessoais sensíveis:** não coleta `player.Name`, `DisplayName`, chat, inventário, `TeleportData`, `LaunchData` ou coordenadas `Vector3`.
 - **Orçamento rígido de rede:** a cada **45s** envia até 3 lotes de 100 eventos (fila limitada a 300; cheia, descarta primeiro interações; máx. 20 interações por jogador a cada 45s) para `https://tally.lgvssolutions.com/v1/ingest/batch`, com envio final no `BindToClose` (espera de cerca de 5s) e *circuit breaker* automático: pausa crescente após 3 falhas seguidas (2 a 15 min), respeito a `Retry-After` no HTTP 429, pausa de 30 min se a chave for recusada e descarte de lote inválido (HTTP 400/413).
 
@@ -18,6 +18,36 @@ Conector **100% aberto, auditável e somente leitura** para o piloto **TallyBlox
 4. `player_died` — `Humanoid.Died` (`seconds_since_join`, `death_index_in_session`)
 5. `prompt_triggered` — `ProximityPromptService.PromptTriggered` (até 80 chars por campo)
 6. `gamepass_prompt_finished` — `PromptGamePassPurchaseFinished` + `GetProductInfoAsync` em cache + deduplicação de cancelamentos repetidos
+
+## Variáveis ao vivo (opcional, desligado por padrão)
+
+Permite mudar valores do jogo pelo painel do TallyBlox sem derrubar servidores. Para ligar, troque no Script `local CONFIG_AO_VIVO = false` por `true`. O recurso também precisa estar publicado no painel e no servidor do TallyBlox; até lá, ligar não muda nada.
+
+- **Sem requisição extra:** o envio de sempre informa a versão que o servidor do jogo já tem, e a resposta só traz valores quando há versão mais nova.
+- **Onde ficam:** atributos de `ServerStorage.TallyBloxConfig`, visíveis só no servidor. Não crie um objeto com esse nome. `_version` é o último atributo gravado.
+- **Só dados:** número, booleano ou texto (até 1000 bytes), no máximo 100. Nada é executado.
+- **Prazo:** chega no próximo envio (a cada 45s). Depois de falhas, o Script faz pausas e pode levar 15 minutos ou mais (30 se a chave for recusada).
+- **Sem resposta do TallyBlox:** fica o último valor recebido; um servidor novo usa o padrão do seu código.
+- **Atenção:** quem controlar a sua conta do painel muda esses valores no jogo em execução. Nunca guarde senhas ou chaves em variáveis.
+
+No código do seu jogo, leia na hora de usar, sempre com valor padrão:
+
+```lua
+local ServerStorage = game:GetService("ServerStorage")
+
+local function lerConfig(nome, padrao)
+	local pasta = ServerStorage:FindFirstChild("TallyBloxConfig")
+	local valor = pasta and pasta:GetAttribute(nome)
+	if type(valor) ~= type(padrao) then return padrao end
+	return valor
+end
+
+local preco = lerConfig("PrecoEspada", 100)
+```
+
+Não use `valor or padrao`: quando o valor publicado é `false`, essa forma devolve o padrão.
+
+Roteiro de teste: [`docs/teste-variaveis-ao-vivo.md`](docs/teste-variaveis-ao-vivo.md).
 
 ## Instalação (até 5 minutos)
 
